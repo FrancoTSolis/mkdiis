@@ -1,7 +1,9 @@
-"""Extrapolation of the Fock matrix: commutator DIIS (Pulay) and ADIIS (Hu and Yang).
+"""Extrapolation of the Fock matrix: commutator DIIS (Pulay), ADIIS (Hu and Yang) and EDIIS (Kudin, Scuseria and
+Cancès).
 
-Both return the extrapolated density together with the extrapolated Fock matrix, since the model-kernel
-correction needs the density change of the Roothaan step, D_R - D_bar.
+All return the extrapolated density together with the extrapolated Fock matrix, since the model-kernel
+correction needs the density change of the Roothaan step, D_R - D_bar, and keep their last coefficients in self.c,
+from which run_scf forms Gaussian's EDIIS/CDIIS combination.
 """
 import numpy as np
 from scipy.optimize import minimize
@@ -31,6 +33,7 @@ class CDIIS:
         w, v = np.linalg.eigh(B)
         keep = np.abs(w) > 1e-14 * np.abs(w).max()
         c = (v[:, keep] @ ((v[:, keep].T @ rhs) / w[keep]))[:n]
+        self.c = c
         F_bar = sum(ci * Fi for ci, Fi in zip(c, self.F))
         D_bar = sum(ci * Di for ci, Di in zip(c, self.D))
         return F_bar, D_bar
@@ -65,4 +68,45 @@ class ADIIS:
         t0[-1] = 1.0
         t = minimize(fun, t0, method="BFGS", options=dict(gtol=1e-12, maxiter=500)).x
         c = t ** 2 / np.dot(t, t)
+        self.c = c
+        return sum(ci * Fi for ci, Fi in zip(c, self.F)), sum(ci * Di for ci, Di in zip(c, self.D))
+
+
+class EDIIS:
+    """Kudin, Scuseria and Cancès (2002): coefficients on the simplex that minimize the interpolated energy
+    f(c) = sum_i c_i E_i - 1/4 sum_ij c_i c_j <D_i - D_j, F_i - F_j>.
+
+    D_i are the total (restricted) or the stacked alpha and beta (unrestricted) density matrices and F_i = dE/dD_i,
+    so that f(c) is the exact energy of the interpolated density for Hartree-Fock.  The minimum is searched by BFGS
+    in squared variables c_i = t_i^2 / sum_k t_k^2, started from the lowest-energy point, the newest point and the
+    centre of the simplex."""
+
+    def __init__(self, space=8):
+        self.space = space
+        self.F, self.D, self.E = [], [], []
+
+    def update(self, F, D, e):
+        self.F.append(F)
+        self.D.append(D)
+        self.E.append(float(e))
+        if len(self.F) > self.space:
+            self.F.pop(0), self.D.pop(0), self.E.pop(0)
+        n = len(self.F)
+        M = np.array([[np.vdot(Di, Fj) for Fj in self.F] for Di in self.D])
+        d = np.diag(M)
+        Q = 0.25 * (d[:, None] + d[None, :] - M - M.T)
+        es = np.array(self.E) - min(self.E)
+
+        def fun(t):
+            c = t ** 2 / np.dot(t, t)
+            return es @ c - c @ Q @ c
+
+        best = None
+        for k in sorted({int(np.argmin(es)), n - 1, -1}):
+            t0 = np.ones(n) if k < 0 else np.where(np.arange(n) == k, 1.0, 0.1)
+            r = minimize(fun, t0, method="BFGS", options=dict(gtol=1e-12, maxiter=500))
+            if best is None or r.fun < best.fun:
+                best = r
+        c = best.x ** 2 / np.dot(best.x, best.x)
+        self.c = c
         return sum(ci * Fi for ci, Fi in zip(c, self.F)), sum(ci * Di for ci, Di in zip(c, self.D))

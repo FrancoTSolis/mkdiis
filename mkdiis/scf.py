@@ -4,7 +4,7 @@ import time
 import numpy as np
 
 from .correction import correct_cg, correct_exact, correct_fock, correct_hx, correct_lowrank, fermi_occ
-from .diis import ADIIS, CDIIS
+from .diis import ADIIS, CDIIS, EDIIS
 from .model import AuxHartreeModel
 
 PRESETS = {"spd": "spd", "s": "s", "jfit": "def2-universal-jfit"}
@@ -31,8 +31,12 @@ def run_scf(mf, dm0, model=None, max_cycle=150, conv_tol=1e-9, conv_tol_grad=Non
     mf, dm0: the PySCF mean-field object and the initial density matrix (mf.get_init_guess()).
     model: None (plain DIIS), an AuxHartreeModel (built here), or "exact" (the exact-kernel bound).
     solver: "lowrank" (Woodbury, dense-store model) or "cg" (AO-direct conjugate gradients, any store).
-    accel: "cdiis", or "adiis" (ADIIS until the DIIS error norm drops below adiis_switch or after adiis_max_cycle
-        cycles, then CDIIS, as in Q-Chem's ADIIS_DIIS).
+    diis_space: number of Fock and density matrices kept by DIIS, ADIIS and EDIIS (8, as in PySCF).
+    accel: "cdiis", "adiis" (ADIIS until the DIIS error norm drops below adiis_switch or after adiis_max_cycle
+        cycles, then CDIIS, as in Q-Chem's ADIIS_DIIS), "ediis" (EDIIS with the same switch), or "ediis_cdiis"
+        (Garza and Scuseria's combination used by Gaussian: EDIIS coefficients while the largest element of the
+        commutator error is above 1e-1, CDIIS below 1e-4, and w c_EDIIS + (1 - w) c_CDIIS with w = 10 max|e| in
+        between).
     model_off_grad: apply the correction only while the orbital-gradient norm of the previous cycle is above this
         value (0 = always).  model_on_grad: ... and only once it has dropped below this value (inf = from the first
         cycle), so that plain DIIS takes the first steps; 0.05 is the delayed start used for open shells.
@@ -44,7 +48,8 @@ def run_scf(mf, dm0, model=None, max_cycle=150, conv_tol=1e-9, conv_tol_grad=Non
     Convergence and the DIIS schedule follow PySCF: no extrapolation before diis_start_cycle, |dE| < conv_tol and
     orbital-gradient norm < conv_tol_grad (default sqrt(conv_tol)).  A Fock build is counted for the initial guess
     and for every cycle.  Returns a dict with the statistics (converged, e_tot, cycles, nfock, nresp, wall, t_model,
-    t_fock, hist = [(cycle, energy, gradient norm, max|kappa|)]) and the final dm, fock, mo_coeff and mo_occ.
+    t_fock, hist = [(cycle, energy, gradient norm, max|kappa|)]) and the final dm, fock, mo_coeff, mo_occ and
+    mo_energy (diagonal of the final Fock matrix in the final orbitals).
     """
     if conv_tol_grad is None:
         conv_tol_grad = np.sqrt(conv_tol)
@@ -68,7 +73,8 @@ def run_scf(mf, dm0, model=None, max_cycle=150, conv_tol=1e-9, conv_tol_grad=Non
     e_obj, entropy = e_tot, 0.0
     nfock, nresp, converged = 1, 0, False
     diis = CDIIS(diis_space)
-    adiis = ADIIS(diis_space) if accel == "adiis" else None
+    glob = {"adiis": ADIIS, "ediis": EDIIS, "ediis_cdiis": EDIIS}.get(accel)
+    glob = glob(diis_space) if glob is not None else None
     hist, napply = [], []
     fock_new = mf.get_fock(h1e, s1e, vhf, dm)
     mo_c, mo_occ = None, None
@@ -80,12 +86,19 @@ def run_scf(mf, dm0, model=None, max_cycle=150, conv_tol=1e-9, conv_tol_grad=Non
             err = np.array([X.T @ (fock[s] @ dm[s] @ s1e - s1e @ dm[s] @ fock[s]) @ X for s in range(2)])
         if cycle >= diis_start_cycle:
             F_bar, D_bar = diis.update(fock, dm, err)
-            if adiis is not None:
-                F_ad, D_ad = adiis.update(fock, dm)
-                if np.linalg.norm(err) > adiis_switch and cycle < adiis_max_cycle:
-                    F_bar, D_bar = F_ad, D_ad
+            if glob is not None:
+                F_g, D_g = glob.update(fock, dm) if accel == "adiis" else glob.update(fock, dm, e_obj)
+                if accel == "ediis_cdiis":
+                    emax = np.abs(err).max()
+                    w = 1.0 if emax > 1e-1 else (0.0 if emax < 1e-4 else 10.0 * emax)
+                    if w > 0:
+                        c = w * glob.c + (1.0 - w) * diis.c
+                        F_bar = sum(ci * Fi for ci, Fi in zip(c, diis.F))
+                        D_bar = sum(ci * Di for ci, Di in zip(c, diis.D))
+                elif np.linalg.norm(err) > adiis_switch and cycle < adiis_max_cycle:
+                    F_bar, D_bar = F_g, D_g
                 else:
-                    adiis = None
+                    glob = None
         else:
             F_bar, D_bar = fock, dm
         mo_e, mo_c = mf.eig(F_bar, s1e)
@@ -145,6 +158,11 @@ def run_scf(mf, dm0, model=None, max_cycle=150, conv_tol=1e-9, conv_tol_grad=Non
                wall=time.perf_counter() - t0, t_model=t_model, t_model_build=t_model_build, t_fock=t_fock,
                napply=napply, hist=hist,
                mo_occ=None if mo_occ is None else np.asarray(mo_occ).tolist(), mo_coeff=mo_c, dm=dm, fock=fock_new)
+    if mo_c is not None:
+        if np.ndim(mo_c) == 2:
+            out["mo_energy"] = np.einsum("pi,pq,qi->i", mo_c, fock_new, mo_c)
+        else:
+            out["mo_energy"] = np.array([np.einsum("pi,pq,qi->i", mo_c[s], fock_new[s], mo_c[s]) for s in range(2)])
     if smearing > 0:
         out.update(e_free=float(e_obj), entropy=float(entropy), smearing=smearing)
     return out
@@ -176,5 +194,5 @@ def kernel(mf, model="spd", dm0=None, solver="auto", **kwargs):
         mo_occ = mf.get_occ(mo_e, mo_c)
     mf.mo_energy, mf.mo_coeff, mf.mo_occ = mo_e, mo_c, mo_occ
     mf.e_tot, mf.converged = res["e_tot"], res["converged"]
-    mf.mkdiis_stats = {k: v for k, v in res.items() if k not in ("dm", "fock", "mo_coeff", "mo_occ")}
+    mf.mkdiis_stats = {k: v for k, v in res.items() if k not in ("dm", "fock", "mo_coeff", "mo_occ", "mo_energy")}
     return mf.e_tot

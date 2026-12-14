@@ -165,7 +165,7 @@ def main():
     for name, zinc in (("h2tpp", False), ("zntpp", True)):
         atoms, chg = tpp(zinc)
         out[name] = dict(atoms=atoms, charge=chg, spin=0)
-    for n in (10, 15, 20):
+    for n in (2, 4, 6, 8, 10, 15, 20):
         out[f"ala{n}"] = dict(atoms=to_atoms(helix(n)), charge=0, spin=0)
     pdb = os.path.join(HERE, "data", "1L2Y.pdb")
     if os.path.exists(pdb):

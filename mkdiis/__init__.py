@@ -11,5 +11,5 @@ from .model import AuxHartreeModel
 from .scf import kernel, run_scf
 from .stability import internal_stability, lowest_roots
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 __all__ = ["AuxHartreeModel", "internal_stability", "kernel", "lowest_roots", "run_scf"]

@@ -10,13 +10,17 @@ Systems:   tmqm:<index>:<state>     tmQM complex from data/tmqm_small.json, B3LY
            large:<name>[:<xc>[:<basis>]]  entry of data/large.json, default B3LYP/def2-SVP; point charges in the
                                     entry (Trp-cage counter-charges) are added as an external potential
            cdimid:<guess>           Cd(II)-imidazole, B3LYP/3-21G (the Q-Chem manual's ADIIS example)
-           --xc and --basis override the functional ("hf" for Hartree-Fock) and basis of any system.
+           twist:<degrees>          ethylene with one CH2 group rotated about the C=C axis, B3LYP/def2-SVP
+           --xc and --basis override the functional ("hf" for Hartree-Fock) and basis of any system, and --grid
+           and --nlcgrid its integration grids.
 Methods:   diis        this driver without correction (reproduces PySCF's DIIS cycle by cycle)
            mk_spd      MK(spd), the default model; mk_s: MK(s); mk_jfit: MK(J-fit), def2-universal-jfit
            mk_spd_cg   MK(spd) with the AO-direct conjugate-gradient solver, for the large molecules
            mk_spd_k    MK(spd) plus the hybrid's exact exchange in the same auxiliary basis (MINRES solve)
            mk_exact    the exact-kernel bound (each product is a response build)
            adiis, adiis_<mk method>   ADIIS until the DIIS error drops below 1e-3, then DIIS / MK-DIIS
+           ediis, ediis_<mk method>   EDIIS with the same switch
+           ecd, ecd_<mk method>       Gaussian's EDIIS/CDIIS combination (run_scf accel="ediis_cdiis")
            pyscf, pyscf_adiis, pyscf_ediis   PySCF's own DIIS variants
            pyscf_soscf (second-order CIAH), pyscf_soscf_dfh (CIAH with the Hessian density-fitted in
            def2-universal-jfit)
@@ -69,6 +73,18 @@ def icosahedron(el):
     return [(el, 0.0, 0.0, 0.0)] + [(el, *x) for x in v]
 
 
+def twisted_ethylene(deg):
+    """Ethylene (C=C 1.339, C-H 1.087 Angstrom, HCC 121.3 degrees) with the second CH2 group rotated by deg."""
+    cc, ch, hcc = 1.339, 1.087, np.radians(121.3)
+    atoms = [("C", -cc / 2, 0.0, 0.0), ("C", cc / 2, 0.0, 0.0)]
+    t = np.radians(deg)
+    for sx, rot in ((-1, 0.0), (1, t)):
+        for sy in (1, -1):
+            y = sy * ch * np.sin(hcc)
+            atoms.append(("H", sx * (cc / 2 - ch * np.cos(hcc)), y * np.cos(rot), y * np.sin(rot)))
+    return atoms
+
+
 def make_system(spec):
     """Molecule, functional and initial guess for a system specification."""
     parts = spec.split(":")
@@ -97,6 +113,9 @@ def make_system(spec):
     if parts[0] == "acene":
         mol = gto.M(atom=acene(int(parts[1])), basis="def2-svp", verbose=0)
         return mol, "pbe", "minao"
+    if parts[0] == "twist":
+        mol = gto.M(atom=twisted_ethylene(float(parts[1])), basis="def2-svp", verbose=0)
+        return mol, "b3lyp", "minao"
     if parts[0] == "ico":
         el, chg = parts[1], int(parts[2])
         nelec = 13 * gto.charge(el) - chg
@@ -124,12 +143,52 @@ def override_basis(mol, basis):
     return out
 
 
-def make_mf(mol, xc, max_memory=3000, solvent=None):
+def sg1_prune(nuc, rads, n_ang, radii=None):
+    """SG-1 pruning of a (50,194) grid; SG-1 is defined up to Ar, heavier atoms keep the full grid."""
+    if nuc <= 18:
+        return dft.gen_grid.sg1_prune(nuc, rads, n_ang)
+    return np.full(len(rads), n_ang, dtype=int)
+
+
+def set_grid(grids, spec):
+    """spec: a PySCF grid level ("3"), an unpruned atom grid ("99,590") or "sg1" (SG-1, pruned (50,194))."""
+    if spec == "sg1":
+        grids.atom_grid, grids.prune = (50, 194), sg1_prune
+    elif "," in spec:
+        grids.atom_grid, grids.prune = tuple(int(v) for v in spec.split(",")), None
+    else:
+        grids.level = int(spec)
+
+
+def frontier(mo_e, mo_occ):
+    """HOMO and LUMO energies (Hartree) of each spin channel by the aufbau count of its electrons, and the smallest
+    HOMO-LUMO gap of the channels in eV."""
+    if mo_e is None:
+        return None
+    mo_e, mo_occ = np.asarray(mo_e, float), np.asarray(mo_occ, float)
+    restricted = mo_e.ndim == 1
+    if restricted:
+        mo_e, mo_occ = mo_e[None], mo_occ[None]
+    homo, lumo = [], []
+    for e, n in zip(mo_e, mo_occ):
+        e = np.sort(e)
+        nocc = int(round(n.sum() / (2.0 if restricted else 1.0)))
+        homo.append(float(e[nocc - 1]) if nocc > 0 else None)
+        lumo.append(float(e[nocc]) if nocc < e.size else None)
+    gaps = [(lu - ho) * 27.211386 for ho, lu in zip(homo, lumo) if ho is not None and lu is not None]
+    return dict(homo=homo, lumo=lumo, gap_ev=min(gaps) if gaps else None)
+
+
+def make_mf(mol, xc, max_memory=3000, solvent=None, grid=None, nlcgrid=None):
     """RKS/UKS (RHF/UHF for xc="hf"); PBE runs density-fitted in def2-universal-jfit, as in the paper."""
     if xc.lower() == "hf":
         mf = scf.RHF(mol) if mol.spin == 0 else scf.UHF(mol)
     else:
         mf = dft.RKS(mol, xc=xc) if mol.spin == 0 else dft.UKS(mol, xc=xc)
+        if grid:
+            set_grid(mf.grids, grid)
+        if nlcgrid:
+            set_grid(mf.nlcgrids, nlcgrid)
     if xc == "pbe":
         mf = mf.density_fit()
     if solvent:
@@ -175,6 +234,7 @@ def main():
     ap.add_argument("--smearing", type=float, default=0.0, help="Fermi-Dirac width in Hartree (this driver only)")
     ap.add_argument("--model_form", default="rotate", help="rotate (orbital rotation) or fock (Fock correction)")
     ap.add_argument("--no_intraband", action="store_true", help="with smearing, drop the f' and dmu terms of chi0")
+    ap.add_argument("--diis_space", type=int, default=8, help="DIIS subspace of this driver (PySCF's default is 8)")
     ap.add_argument("--cg_rtol", type=float, default=1e-3)
     ap.add_argument("--screen", type=float, default=1e-10, help="pair screening of the CG model (0 = none)")
     ap.add_argument("--max_memory", type=int, default=3000, help="PySCF max_memory in MB")
@@ -182,6 +242,8 @@ def main():
                     help="drop AO combinations with overlap eigenvalue below this (canonical orthogonalization)")
     ap.add_argument("--xc", default=None, help="override the functional of the system (hf = Hartree-Fock)")
     ap.add_argument("--basis", default=None, help="override the basis set of the system")
+    ap.add_argument("--grid", default=None, help="xc grid: PySCF level, unpruned atom grid '99,590', or sg1")
+    ap.add_argument("--nlcgrid", default=None, help="VV10 grid, same forms as --grid")
     ap.add_argument("--solvent", default=None, help="IEF-PCM solvent (water)")
     ap.add_argument("--perturb", type=float, default=0.0,
                     help="restart test: converge the given geometry with PySCF, displace every atom by a Gaussian "
@@ -201,7 +263,7 @@ def main():
     guess = args.guess or guess
     restart = None
     if args.perturb > 0:
-        mf0 = make_mf(mol, xc, args.max_memory, args.solvent)
+        mf0 = make_mf(mol, xc, args.max_memory, args.solvent, args.grid, args.nlcgrid)
         mf0.conv_tol = 1e-10
         mf0.kernel()
         rng = np.random.default_rng(args.seed)
@@ -210,7 +272,7 @@ def main():
         restart = dict(perturb=args.perturb, seed=args.seed, ref_converged=bool(mf0.converged),
                        rms_shift=float(np.sqrt((shift ** 2).mean())))
         guess = "restart"
-    mf = make_mf(mol, xc, args.max_memory, args.solvent)
+    mf = make_mf(mol, xc, args.max_memory, args.solvent, args.grid, args.nlcgrid)
     if args.lindep > 0:
         mf = scf.addons.remove_linear_dep_(mf, threshold=args.lindep, lindep=args.lindep)
     if restart is not None:
@@ -258,7 +320,7 @@ def main():
     t0 = time.perf_counter()
     rec = dict(system=args.system, method=args.method, natm=mol.natm, nao=mol.nao, nelec=mol.nelec,
                xc=xc, basis=str(mol.basis), guess=guess, max_cycle=args.max_cycle, solvent=args.solvent,
-               restart=restart)
+               restart=restart, grid=args.grid, nlcgrid=args.nlcgrid, nlc=str(getattr(mf, "nlc", "")))
     if args.method.startswith("aurora"):
         import pyscf_aurora  # noqa: F401  (registers mf.aurora)
         mf = mf.aurora()
@@ -283,7 +345,7 @@ def main():
                                backend_jk_calls=st.get("backend_jk_calls"),
                                fidelity_final=st.get("hessian_fidelity_final"),
                                scf_wall_time=st.get("scf_wall_time")))
-        dm, mo_c, mo_occ = mf.make_rdm1(), mf.mo_coeff, mf.mo_occ
+        dm, mo_c, mo_occ, mo_e = mf.make_rdm1(), mf.mo_coeff, mf.mo_occ, getattr(mf, "mo_energy", None)
     elif args.method.startswith("pyscf"):
         cyc = []
         if args.method == "pyscf_adiis":
@@ -299,18 +361,20 @@ def main():
         mf.kernel(dm0)
         rec.update(converged=bool(mf.converged), e_tot=float(mf.e_tot), cycles=len(cyc), nfock=len(cyc) + 1,
                    nresp=0, wall=time.perf_counter() - t0, t_model=0.0)
-        dm, mo_c, mo_occ = mf.make_rdm1(), mf.mo_coeff, mf.mo_occ
+        dm, mo_c, mo_occ, mo_e = mf.make_rdm1(), mf.mo_coeff, mf.mo_occ, getattr(mf, "mo_energy", None)
     else:
-        accel = "adiis" if args.method.startswith("adiis") else "cdiis"
-        key = args.method[len("adiis_"):] if args.method.startswith("adiis_") else args.method
-        key = "diis" if key == "adiis" else key
+        accel, key = "cdiis", args.method
+        for prefix, acc in (("adiis", "adiis"), ("ediis", "ediis"), ("ecd", "ediis_cdiis")):
+            if args.method == prefix or args.method.startswith(prefix + "_"):
+                accel, key = acc, args.method[len(prefix) + 1:] or "diis"
         model, solver = make_model(key, args)
         log = print if args.verbose else None
         kw = dict(max_cycle=args.max_cycle, max_rot=args.max_rot, accel=accel, model_off_grad=args.off_grad,
-                  model_on_grad=args.on_grad, solver=solver, cg_rtol=args.cg_rtol, smearing=args.smearing,
-                  model_form=args.model_form, intraband=not args.no_intraband, log=log)
+                  model_on_grad=args.on_grad, diis_space=args.diis_space, solver=solver, cg_rtol=args.cg_rtol,
+                  smearing=args.smearing, model_form=args.model_form, intraband=not args.no_intraband, log=log)
         res = mkdiis.run_scf(mf, dm0, model=model, **kw)
         dm, mo_c, mo_occ = res.pop("dm"), res.pop("mo_coeff"), np.asarray(res.pop("mo_occ"))
+        mo_e = res.pop("mo_energy", None)
         res.pop("fock")
         rounds = []
         for _ in range(args.stab):
@@ -320,6 +384,7 @@ def main():
                 break
             res2 = mkdiis.run_scf(mf, mf.make_rdm1(mo_new, mo_occ), model=model, **kw)
             dm, mo_c, mo_occ = res2.pop("dm"), res2.pop("mo_coeff"), np.asarray(res2.pop("mo_occ"))
+            mo_e = res2.pop("mo_energy", None)
             res2.pop("fock")
             res2["cycles"] += res["cycles"]
             res2["nfock"] += res["nfock"]
@@ -328,9 +393,9 @@ def main():
             res = res2
         res["stab_rounds"] = rounds
         rec.update(res)
-        rec.update(max_rot=args.max_rot, theta=args.theta, off_grad=args.off_grad, on_grad=args.on_grad,
-                   smearing=args.smearing, model_form=args.model_form, stab_mode=args.stab_mode,
-                   intraband=not args.no_intraband)
+        rec.update(diis_space=args.diis_space, max_rot=args.max_rot, theta=args.theta, off_grad=args.off_grad,
+                   on_grad=args.on_grad, smearing=args.smearing, model_form=args.model_form,
+                   stab_mode=args.stab_mode, intraband=not args.no_intraband)
         if solver == "cg":
             rec.update(cg_rtol=args.cg_rtol, screen=args.screen, npair_kept=int(model.npair), cond_j=model.cond_j)
     rec["njk"] = njk[0]
@@ -343,6 +408,7 @@ def main():
     if np.ndim(dm) == 3:
         occ = (mo_c[0][:, mo_occ[0] > 0], mo_c[1][:, mo_occ[1] > 0])
         rec["s2"] = float(scf.uhf.spin_square(occ, s)[0])
+    rec["frontier"] = frontier(mo_e, mo_occ)
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
     with open(args.out + ".part", "w") as f:
         json.dump(rec, f)

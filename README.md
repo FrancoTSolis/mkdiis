@@ -94,16 +94,17 @@ including density-fitted and PCM ones. Useful options:
 |---|---|
 | `model` | `"spd"` (default), `"s"`, `"jfit"` (full fitting basis, close to the exact Hartree kernel), `"exact"` (exact kernel, an upper bound that costs response builds), `None` (plain DIIS), or an `AuxHartreeModel` |
 | `solver` | `"lowrank"` (Woodbury) or `"cg"` (AO-direct conjugate gradients, low memory); `"auto"` switches to CG above 1000 basis functions |
-| `accel="adiis"` | ADIIS for the first steps, then DIIS; for poor starting guesses (Hu and Yang 2010) |
+| `accel` | `"cdiis"` (default); `"adiis"` (ADIIS of Hu and Yang 2010) or `"ediis"` (EDIIS of Kudin, Scuseria and Cancès 2002) for the first steps, then DIIS; `"ediis_cdiis"`, Gaussian's smooth combination of EDIIS and DIIS (Garza and Scuseria 2012). The energy-based schemes help from poor starting guesses, and the model applies to all of them |
+| `diis_space` | number of Fock and density matrices kept by DIIS, ADIIS and EDIIS (8, as in PySCF) |
 | `model_on_grad=0.05` | let DIIS take the first steps and switch the model on below this orbital-gradient norm; recommended for open shells |
 | `smearing=0.005` | Fermi–Dirac occupations of this width (Hartree); the model then includes the density-of-states term at the Fermi level |
 | `conv_tol`, `max_cycle`, `max_rot` | energy threshold (1e-9 Hartree; the gradient threshold is its square root, as in PySCF), cycle limit, cap on the rotation per step (0.3 rad) |
 
 `mkdiis.run_scf(mf, dm0, model=mkdiis.AuxHartreeModel("spd"), ...)` is the lower-level driver; it returns the
-statistics (Fock builds, wall time, time spent on the model, the convergence history) together with the final density
-and orbitals. `AuxHartreeModel(kind, theta=0.2, store="dense"|"tril", screen=0.0, exchange=False)` builds the model
-kernel for any PySCF auxiliary basis; `exchange=True` adds the exact exchange of a hybrid functional in the same
-basis.
+statistics (Fock builds, wall time, time spent on the model, the convergence history) together with the final density,
+orbitals and orbital energies. `AuxHartreeModel(kind, theta=0.2, store="dense"|"tril", screen=0.0, exchange=False)`
+builds the model kernel for any PySCF auxiliary basis; `exchange=True` adds the exact exchange of a hybrid functional
+in the same basis.
 
 For open shells, check the converged solution with `mkdiis.internal_stability(mf, mo_coeff, mo_occ)`, a block
 Davidson search for a negative orbital-Hessian eigenvalue that is more reliable than a single-vector start; on
@@ -120,9 +121,9 @@ instability it returns orbitals rotated along the unstable mode, from which to r
 
 ## Reproducing the paper
 
-`benchmarks/bench.py` runs one method on one system and writes a JSON record; `benchmarks/summarize.py` turns a
-directory of records into success counts, median builds and geometric-mean ratios against DIIS. For example, the
-closed-shell benchmark of Table 1:
+`benchmarks/bench.py` runs one method on one system and writes a JSON record, which includes the HOMO–LUMO gap of the
+final orbitals; `benchmarks/summarize.py` turns a directory of records into success counts, median builds and
+geometric-mean ratios against DIIS. For example, the closed-shell benchmark of Table 1:
 
 ```bash
 cd benchmarks
@@ -138,18 +139,34 @@ python summarize.py results/organic
 
 | paper | systems | options |
 |---|---|---|
-| Table 1, closed shells | `tmqm:<i>:singlet`, `organic:<i>` | `--method diis mk_s mk_spd mk_jfit mk_exact`; `--guess atom` or `sap` for the other guesses; `--method pyscf_soscf_dfh` for second order |
-| Table 2, other models and starting points | the first 40 tmQM complexes and the 50 organic molecules | `--xc hf` or `wb97x`, `--method mk_spd_k` (exchange in the model), `--basis def2-tzvp` or `def2-svpd`, `--solvent water`, `--perturb 0.03` (restart) |
-| Table 3, other accelerators | same subset | `--method aurora aurora_auxfull` (needs `pip install pyscf-aurora`) |
-| Table 4, large molecules | `large:<name>` (`C24H12`, `C54H18`, `C96H24`, `thio6`, `thio10`, `h2tpp`, `zntpp`, `ala10`, `ala15`, `ala20`, `trpcage`, `water51`), `acene:<n>` | `--method diis mk_spd_cg`; `timing.py large:<name>` for the cost per cycle |
-| Table 5, poor guesses | `tmqm:<i>:singlet`, `organic:<i>` | `--guess core --method diis mk_spd adiis adiis_mk_spd` |
+| Table 1, closed shells | `tmqm:<i>:singlet`, `organic:<i>` | `--method diis mk_s mk_spd mk_jfit mk_exact`; `--guess atom` or `sap` for the other guesses; `--method pyscf_soscf_dfh` for second order, `aurora` for AURORA-SCF (needs `pip install pyscf-aurora`) |
+| Table 2, large molecules | `large:<name>` (`C24H12`, `C54H18`, `C96H24`, `thio6`, `thio10`, `h2tpp`, `zntpp`, `ala10`, `ala15`, `ala20`, `trpcage`, `water51`), `acene:<n>` | `--method diis mk_spd_cg`; `timing.py large:<name>` for the cost per cycle |
+| Table 3, other functionals, basis sets, solvent and restarts | the first 40 tmQM complexes and the 50 organic molecules | `--xc hf`, `wb97x`, `r2scan`, `b97m-v` or `wb97m-v` (the last three with `--grid 99,590`, and `--nlcgrid sg1` for VV10), `--method mk_spd_k` (exchange in the model), `--basis def2-tzvp` or `def2-svpd`, `--solvent water`, `--perturb 0.03` (restart) |
+| Table 4, core-Hamiltonian guess | `tmqm:<i>:singlet`, `organic:<i>` | `--guess core --method diis mk_spd adiis adiis_mk_spd ediis ediis_mk_spd ecd ecd_mk_spd` (`ecd` is EDIIS/CDIIS) |
+| Table 5, open shells | `tmqm:<i>:triplet`, `radical:<i>` | `--on_grad 0.05` (delayed model), `--stab 2 --stab_mode block`; `classify.py` tells minima from saddle points |
 | Table 6, metal clusters | `ico:<El>:<charge>` | `--smearing 0.002`, `0.005` or `0.01`; `--no_intraband` drops the Fermi-level term |
-| Tables 7–8, open shells | `tmqm:<i>:triplet`, `radical:<i>` | `--on_grad 0.05` (delayed model), `--stab 2 --stab_mode block`; `classify.py` tells minima from saddle points |
+| Table S7, the test cases of Hu and Yang | `cdimid:core`, `large:ch3cho`, `large:ru1`, `large:ru2`, `large:ala10`, `large:water51` | `--guess core` or `atom` with the methods of Table 4 |
+| Table S8, other accelerators | the 90-molecule subset of Table 3 | `--method diis mk_spd aurora aurora_auxfull pyscf_soscf_dfh` |
+| Table S12, twisted ethylene | `twist:<degrees>` (B3LYP; `--xc pbe` for PBE) | the methods of Table 4 and `mk_s` from the MINAO guess, `pyscf_soscf`; `--smearing 0.005` at 88 to 90 degrees |
+| Table S16, DIIS subspace | as in Tables 1 and 5 | `--diis_space 15`; `--guess atom --grid 75,302` for the comparison with Q-Chem on the same grid |
+| Figure 7, Tables S10, S11, S13 and S14, spectra | the same systems | `spectra.py`, see below |
 
 The test sets are in `benchmarks/data`: `organic.json`, 50 common drug-like molecules from PubChem
 (`prep_pubchem.py`); `tmqm_small.json`, 120 complexes drawn at random (seed 0) from the 747 complexes of the tmQM
 set with fewer than 20 atoms (`prep_tmqm.py`); and `large.json`, the large molecules (`prep_large.py`, needs RDKit).
 The Q-Chem baselines of the paper were run with Q-Chem 6.4 and are not part of this repository.
+
+`benchmarks/spectra.py` computes, at the converged solution, the extreme eigenvalues of the linearized DIIS and
+MK-DIIS iterations, the cycles of linear CDIIS from the first Roothaan step, the check of Proposition 2 and, with
+`--diag`, the orbital-energy, Coulomb and exchange–correlation parts of each extreme mode:
+
+```bash
+cd benchmarks
+python spectra.py organic:0 --models s,spd,jfit,lowdin,mulliken --full diis,spd,lowdin,mulliken \
+    --bound spd,lowdin,mulliken                                                      # Tables S10 and S11
+python spectra.py twist:89 --xc pbe --diag --k 6 --spaces 8,15,200 --models s,spd    # Figure 7b, Table S13
+python spectra.py tmqm:33:triplet --diag --k 6 --spaces 8,15,200 --models s,spd      # Table S14
+```
 
 ## Animations and figures
 
@@ -169,7 +186,7 @@ exchange–correlation mean field, and the same DIIS and MK-DIIS steps as the mo
 ## Tests
 
 ```bash
-pytest          # about a minute
+pytest          # one to two minutes
 ```
 
 ## Citation
