@@ -11,7 +11,8 @@ This repository contains the implementation, the benchmark driver and test sets,
 model, the figures and the animations of the paper
 
 > F. Sun, M. Y. Li, H. Cheng, J. Cong, Y. Sun. *Model-Kernel Corrected DIIS: Cheap Response Information for the
-> Roothaan Step.* In preparation.
+> Roothaan Step.* *J. Chem. Theory Comput.* (2026), DOI: [10.1021/acs.jctc.6c02283](https://doi.org/10.1021/acs.jctc.6c02283)
+> ([ChemRxiv preprint](https://chemrxiv.org/doi/10.26434/chemrxiv.15011121)).
 
 ## Charge sloshing, and what the model changes
 
@@ -192,11 +193,12 @@ pytest          # one to two minutes
 ## Citation
 
 ```bibtex
-@unpublished{sun2026mkdiis,
-  author = {Sun, Fang and Li, Miranda Yang and Cheng, Hekai and Cong, Jason and Sun, Yizhou},
-  title  = {Model-Kernel Corrected {DIIS}: Cheap Response Information for the Roothaan Step},
-  note   = {In preparation},
-  year   = {2026}
+@article{sun2026mkdiis,
+  author  = {Sun, Fang and Li, Miranda Yang and Cheng, Hekai and Cong, Jason and Sun, Yizhou},
+  title   = {Model-Kernel Corrected {DIIS}: Cheap Response Information for the Roothaan Step},
+  journal = {J. Chem. Theory Comput.},
+  year    = {2026},
+  doi     = {10.1021/acs.jctc.6c02283}
 }
 ```
 
